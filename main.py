@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import re
 import shlex
@@ -53,6 +54,45 @@ def pick_gemini_model(api_key: str) -> str:
     return ranked[0][2] if ranked else "gemini-flash-lite-latest"
 
 
+def preserve_gemini_thought_signatures():
+    """Gemini 3 models return a thought signature with each tool call and reject the next request (HTTP 400)
+    unless it is sent back. mcp-agent's OpenAI client drops it, so keep it at the HTTP layer and re-attach it."""
+    signatures = {}
+    original_send = httpx.AsyncClient.send
+
+    async def send(self, request, **kwargs):
+        if request.url.host != "generativelanguage.googleapis.com" or not request.url.path.endswith("/chat/completions"):
+            return await original_send(self, request, **kwargs)
+        body = json.loads(request.content or b"{}")
+        changed = False
+        for message in body.get("messages", []):
+            for call in message.get("tool_calls") or []:
+                if "extra_content" not in call:
+                    sig = signatures.get(call.get("id"), "skip_thought_signature_validator")
+                    call["extra_content"] = {"google": {"thought_signature": sig}}
+                    changed = True
+        if changed:
+            headers = {k: v for k, v in request.headers.items() if k.lower() != "content-length"}
+            request = httpx.Request(request.method, request.url, headers=headers, content=json.dumps(body).encode(),
+                                    extensions=request.extensions)
+        response = await original_send(self, request, **kwargs)
+        await response.aread()
+        if response.status_code >= 400:
+            print(f"Gemini API error {response.status_code}: {response.text[:500]}", flush=True)
+            return response
+        try:
+            for choice in response.json().get("choices", []):
+                for call in (choice.get("message") or {}).get("tool_calls") or []:
+                    sig = ((call.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                    if sig and call.get("id"):
+                        signatures[call["id"]] = sig
+        except ValueError:
+            pass
+        return response
+
+    httpx.AsyncClient.send = send
+
+
 def build_settings():
     """Local runs use mcp_agent.config.yaml + secrets as before; the hosted demo is configured from env vars."""
     settings = get_settings()
@@ -61,6 +101,7 @@ def build_settings():
         settings.openai.api_key = gemini_key
         settings.openai.base_url = GEMINI_BASE_URL
         settings.openai.default_model = pick_gemini_model(gemini_key)
+        preserve_gemini_thought_signatures()
     browser_cmd = os.getenv("PLAYWRIGHT_MCP_COMMAND")
     if browser_cmd:
         parts = shlex.split(browser_cmd)
