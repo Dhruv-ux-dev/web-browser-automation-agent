@@ -126,6 +126,9 @@ def build_settings():
         parts = shlex.split(browser_cmd)
         server = settings.mcp.servers["playwright"]
         server.command, server.args = parts[0], parts[1:]
+        # The MCP stdio client only passes a few safe variables to the server, so hand over where Chromium lives.
+        server.env = {**(server.env or {}),
+                      **{k: v for k, v in os.environ.items() if k.startswith("PLAYWRIGHT_") and k != "PLAYWRIGHT_MCP_COMMAND"}}
     return settings
 
 
