@@ -77,8 +77,12 @@ def _patch_client_send(http, signatures):
         body = json.loads(request.content or b"{}")
         changed = False
         for message in body.get("messages", []):
+            # Gemini rejects null where it expects an object ("Value is not a struct: null").
+            for key in [k for k, v in message.items() if v is None and k != "content"]:
+                del message[key]
+                changed = True
             for call in message.get("tool_calls") or []:
-                if "extra_content" not in call:
+                if not call.get("extra_content"):
                     sig = signatures.get(call.get("id"), "skip_thought_signature_validator")
                     call["extra_content"] = {"google": {"thought_signature": sig}}
                     changed = True
@@ -90,6 +94,10 @@ def _patch_client_send(http, signatures):
         await response.aread()
         if response.status_code >= 400:
             print(f"Gemini API error {response.status_code}: {response.text[:500]}", flush=True)
+            null_paths = [f"messages[{i}].{k}" for i, m in enumerate(body.get("messages", []))
+                          for k, v in m.items() if v is None]
+            null_paths += [k for k, v in body.items() if v is None]
+            print(f"Request keys: {sorted(body)}; null fields: {null_paths}", flush=True)
             return response
         try:
             for choice in response.json().get("choices", []):
