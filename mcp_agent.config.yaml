@@ -1,8 +1,8 @@
 execution_engine: asyncio
 logger:
   transports: [console, file]
-  level: debug
-  progress_display: true
+  level: info
+  progress_display: false
   path_settings:
     path_pattern: "logs/mcp-agent-{unique_id}.jsonl"
     unique_id: "timestamp" # Options: "timestamp" or "session_id"

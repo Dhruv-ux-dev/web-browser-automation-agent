@@ -1,0 +1,8 @@
+.git
+.venv
+venv
+logs
+docs
+mcp_agent.secrets.yaml
+.env
+__pycache__
