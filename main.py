@@ -1,4 +1,5 @@
 import asyncio
+import importlib
 import json
 import os
 import re
@@ -56,9 +57,19 @@ def pick_gemini_model(api_key: str) -> str:
 
 def preserve_gemini_thought_signatures():
     """Gemini 3 models return a thought signature with each tool call and reject the next request (HTTP 400)
-    unless it is sent back. mcp-agent's OpenAI client drops it, so keep it at the HTTP layer and re-attach it."""
+    unless it is sent back. mcp-agent's OpenAI client drops it, so keep it at the HTTP layer and re-attach it.
+    Newer openai releases send through httpx2 instead of httpx, so patch every HTTP client library present."""
     signatures = {}
-    original_send = httpx.AsyncClient.send
+    for module_name in ("httpx", "httpx2"):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        _patch_client_send(module, signatures)
+
+
+def _patch_client_send(http, signatures):
+    original_send = http.AsyncClient.send
 
     async def send(self, request, **kwargs):
         if request.url.host != "generativelanguage.googleapis.com" or not request.url.path.endswith("/chat/completions"):
@@ -73,7 +84,7 @@ def preserve_gemini_thought_signatures():
                     changed = True
         if changed:
             headers = {k: v for k, v in request.headers.items() if k.lower() != "content-length"}
-            request = httpx.Request(request.method, request.url, headers=headers, content=json.dumps(body).encode(),
+            request = http.Request(request.method, request.url, headers=headers, content=json.dumps(body).encode(),
                                     extensions=request.extensions)
         response = await original_send(self, request, **kwargs)
         await response.aread()
@@ -90,7 +101,7 @@ def preserve_gemini_thought_signatures():
             pass
         return response
 
-    httpx.AsyncClient.send = send
+    http.AsyncClient.send = send
 
 
 def build_settings():
@@ -161,7 +172,8 @@ class AgentRunner:
                 return "The live demo has reached its hourly task limit. Please try again later."
             self.recent.append(time.time())
             future = asyncio.run_coroutine_threadsafe(self._run(message), self.loop)
-            return future.result(TASK_TIMEOUT + 30)
+            result = future.result(TASK_TIMEOUT + 30)
+            return result or "The agent stopped without a summary (the model API returned an error). Please try again."
         except (asyncio.TimeoutError, TimeoutError):
             return f"The task took longer than {TASK_TIMEOUT} seconds and was stopped. Try a shorter task."
         except Exception as err:
