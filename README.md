@@ -2,6 +2,8 @@
 
 An interactive Streamlit application that accepts natural-language instructions and uses an MCP-connected Playwright browser agent to navigate pages, interact with elements, and summarize information.
 
+**Live demo:** https://mcp-browser-agent-1j75.onrender.com (free hosting, so the first load can take about a minute while it wakes up; one task runs at a time, powered by Google Gemini).
+
 **Maintained and customized by Dhruv Mittal.** This repository adapts an existing browser-automation example; see [Acknowledgements](#acknowledgements) for source attribution.
 
 ![Web Browser Agent app: a task typed into "Specify Actions", ready to run with Execute Command](docs/app-screenshot.png)
