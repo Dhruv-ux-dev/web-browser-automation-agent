@@ -116,6 +116,22 @@ def summarize_webdata_result(tool: str, text: str) -> str:
     return text[:400]
 
 
+MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|<>~$])")
+URL = re.compile(r"https?://[^\s<>()\"'`]+")
+
+
+def markdown_safe(text: str) -> str:
+    """Escape Markdown (and $, which Streamlit renders as maths) so page text shows exactly as it is.
+    URLs are left alone so they stay clickable and show without backslashes."""
+    parts, last = [], 0
+    for match in URL.finditer(text):
+        parts.append(MARKDOWN_SPECIAL.sub(r"\\\1", text[last:match.start()]))
+        parts.append(match.group(0))
+        last = match.end()
+    parts.append(MARKDOWN_SPECIAL.sub(r"\\\1", text[last:]))
+    return "".join(parts)
+
+
 def _quote(value, limit: int = 80) -> str:
     text = " ".join(str(value).split())
     return f"“{text if len(text) <= limit else text[: limit - 1] + '…'}”"

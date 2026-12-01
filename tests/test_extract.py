@@ -30,6 +30,31 @@ def test_readable_text_keeps_structure_and_drops_noise():
         assert noise not in text
 
 
+def test_listing_pages_with_many_articles_keep_every_item():
+    listing = """<html><body><header>Shop</header>
+      <article><h3>A Light in the Attic</h3><p>£51.77</p></article>
+      <article><h3>Tipping the Velvet</h3><p>£53.74</p></article>
+    </body></html>"""
+    _, text, _ = readable_text(listing)
+    assert text.splitlines() == [
+        "Shop", "---", "### A Light in the Attic", "£51.77", "---", "### Tipping the Velvet", "£53.74",
+    ]
+
+
+def test_visual_only_ratings_and_labels_become_text():
+    page = """<body>
+      <p class="star-rating Three"><i class="icon-star"></i><i class="icon-star"></i></p>
+      <span aria-label="4.5 out of 5 stars"></span>
+      <p class="rating"></p>
+    </body>"""
+    assert readable_text(page)[1].splitlines() == ["Rating: Three", "4.5 out of 5 stars"]
+
+
+def test_a_single_article_is_used_as_the_content():
+    page = "<body><div>Site menu</div><article><h1>Story</h1><p>Body text.</p></article></body>"
+    assert readable_text(page)[1] == "# Story\nBody text."
+
+
 def test_readable_text_truncates_at_a_line_boundary():
     _, text, truncated = readable_text(ARTICLE, max_chars=30)
     assert truncated

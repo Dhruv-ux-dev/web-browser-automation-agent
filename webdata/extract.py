@@ -27,15 +27,52 @@ def page_title(soup: BeautifulSoup) -> str:
     return clean(soup.title.get_text()) if soup.title else ""
 
 
+def content_root(soup: BeautifulSoup):
+    """The element that holds the page's content: <main>, else a single <article>, else the body.
+    Listing pages often wrap every item in its own <article>, so several articles mean the whole body."""
+    main = soup.find("main") or soup.find(attrs={"role": "main"})
+    if main is not None:
+        return main
+    articles = soup.find_all("article")
+    if len(articles) == 1:
+        return articles[0]
+    return soup.body or soup
+
+
+RATING_CLASS = re.compile(r"rating|stars?\b", re.I)
+
+
+def _describe_empty_elements(root) -> None:
+    """Give text to elements that show information only visually: an aria-label, or a star rating drawn with CSS
+    classes such as class="star-rating Three"."""
+    for tag in root.find_all(True):
+        if tag.get_text(strip=True):
+            continue
+        label = clean(tag.get("aria-label", ""))
+        classes = tag.get("class") or []
+        if label:
+            tag.append(NavigableString(f" {label} "))
+        elif any(RATING_CLASS.search(c) for c in classes):
+            value = " ".join(c for c in classes if not RATING_CLASS.search(c))
+            if value:
+                tag.append(NavigableString(f" Rating: {value} "))
+
+
 def readable_text(html: str, max_chars: int = 6000) -> tuple[str, str, bool]:
     """Return (title, text, truncated). Headings become '#' lines and list items '- ' lines."""
     soup = parse(html)
     title = page_title(soup)
     for tag in soup(NOISE):
         tag.decompose()
-    root = soup.find("main") or soup.find("article") or soup.body or soup
+    root = content_root(soup)
     for tag in root.find_all(PAGE_CHROME):
         tag.decompose()
+    _describe_empty_elements(root)
+    articles = root.find_all("article")
+    if len(articles) > 1:
+        # Separate the items of a listing so each one's details (rating, price) stay with it.
+        for article in articles:
+            article.insert_before(NavigableString("\n---\n"))
     for level in range(1, 7):
         for heading in root.find_all(f"h{level}"):
             heading.insert(0, NavigableString("#" * level + " "))

@@ -4,6 +4,7 @@ from browser_agent.trace import (
     Job,
     Step,
     describe_step,
+    markdown_safe,
     parse_playwright_result,
     short_args,
     split_tool_name,
@@ -87,6 +88,15 @@ def test_summarize_webdata_result():
     assert summarize_webdata_result("calculate", "155.61") == "155.61"
     page = "URL: http://books.toscrape.com/\nHTTP status: 200\nTitle: All products\n\n### A Light in the ...\n£51.77"
     assert summarize_webdata_result("fetch_page", page) == "HTTP 200 · “All products” · 29 characters of text"
+
+
+def test_markdown_safe_escapes_text_but_not_urls():
+    assert markdown_safe("### A Light in the ... costs $5 *now*") == (
+        r"\#\#\# A Light in the \.\.\. costs \$5 \*now\*"
+    )
+    assert markdown_safe("Open http://books.toscrape.com/a_b.html now.") == (
+        r"Open http://books.toscrape.com/a_b.html now\."
+    )
 
 
 def test_short_args_truncates():
