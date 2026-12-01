@@ -1,8 +1,14 @@
 .git
+.github
 .venv
 venv
 logs
 docs
+tests
+evals
 mcp_agent.secrets.yaml
 .env
 __pycache__
+*.pyc
+.pytest_cache
+.ruff_cache

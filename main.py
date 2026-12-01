@@ -1,336 +1,240 @@
-import asyncio
-import importlib
+"""Streamlit UI for the browser agent: type a task, watch each step live, then read the answer and download data."""
+
+from __future__ import annotations
+
 import json
-import os
 import re
-import shlex
-import threading
 import time
-from collections import deque
 
-import httpx
+import pandas as pd
 import streamlit as st
-from mcp.types import CallToolResult, TextContent
 
-from mcp_agent.app import MCPApp
-from mcp_agent.agents.agent import Agent
-from mcp_agent.config import get_settings
-from mcp_agent.workflows.llm.augmented_llm import RequestParams
-from mcp_agent.workflows.llm.augmented_llm_openai import OpenAIAugmentedLLM
+from browser_agent.config import (
+    MAX_PROMPT_CHARS,
+    MAX_STEPS,
+    TASK_TIMEOUT,
+    TASKS_PER_SESSION,
+    has_credentials,
+    provider,
+)
+from browser_agent.runner import AgentRunner
+from browser_agent.trace import Job, Step, describe_step
 
-GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+REPO_URL = "https://github.com/Dhruv-ux-dev/web-browser-automation-agent"
 
-# Limits for the public live demo. Running locally, they are generous enough not to get in the way.
-TASK_TIMEOUT = int(os.getenv("TASK_TIMEOUT_SECONDS", "150"))
-MAX_STEPS = int(os.getenv("MAX_AGENT_STEPS", "10"))
-TASKS_PER_HOUR = int(os.getenv("TASKS_PER_HOUR", "30"))
-TASKS_PER_SESSION = int(os.getenv("TASKS_PER_SESSION_PER_HOUR", "6"))
-MAX_PROMPT_CHARS = 600
-
-AGENT_INSTRUCTION = """You are a web automation assistant capable of controlling a browser via Playwright.
-    - Access websites and perform actions like click, scroll, fill, and type.
-    - Gather and parse data from web pages.
-    - Take screenshots of targeted elements when relevant.
-    - Present concise markdown summaries of content.
-    - Chain actions sequentially to complete tasks.
-    - Never enter passwords, payment details or personal data, and never submit forms that buy, post or send anything.
-
-Provide a summary report once the instructions have been carried out."""
-
-# Browser tools the agent may use. Playwright MCP also offers tools that run arbitrary code in the server process
-# (browser_run_code_unsafe), upload local files (browser_file_upload) or write files, so those stay off.
-BROWSER_TOOLS = {
-    "browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_click", "browser_type",
-    "browser_press_key", "browser_select_option", "browser_hover", "browser_wait_for", "browser_find",
-    "browser_fill_form", "browser_handle_dialog", "browser_tabs",
+EXAMPLES = {
+    "Read a page": [
+        "Open example.com and tell me the page heading",
+    ],
+    "Extract data": [
+        "Give me a table of the first 10 books on books.toscrape.com with title, price and rating",
+        "From the Wikipedia article 'List of largest cities', make a table of the 10 largest cities by urban "
+        "population",
+    ],
+    "Click and type": [
+        "On https://www.scrapethissite.com/pages/forms/ search for Boston Bruins and tell me how many games they won "
+        "in 1990",
+        "Open https://the-internet.herokuapp.com/dynamic_loading/2, click Start and tell me the text that appears",
+    ],
+    "Calculate": [
+        "What is the total price of the first 3 books on books.toscrape.com?",
+    ],
 }
 
+STATUS_LABELS = {
+    "queued": "Waiting to start…",
+    "starting": "Starting the browser and MCP servers…",
+    "planning": "Planning the task…",
+    "running": "Working in the browser…",
+    "retrying": "First attempt failed, retrying with a different approach…",
+}
 
-class SafeOpenAIAugmentedLLM(OpenAIAugmentedLLM):
-    """mcp-agent's allowed_tools only hides tools from the model; a namespaced call such as
-    'playwright_browser_run_code_unsafe' would still reach the server. Enforce the allowlist on every call."""
-
-    async def call_tool(self, request, tool_call_id=None):
-        name = request.params.name
-        local = name[len("playwright_"):] if name.startswith("playwright_") else name
-        if local not in BROWSER_TOOLS:
-            return CallToolResult(isError=True, content=[TextContent(type="text", text=f"Tool '{name}' is not available.")])
-        if request.params.arguments:
-            request.params.arguments.pop("filename", None)
-        return await super().call_tool(request, tool_call_id)
-
-
-def pick_gemini_model(api_key: str) -> str:
-    """Use GEMINI_MODEL if set, else the newest stable Gemini Flash-Lite model the key can use."""
-    if os.getenv("GEMINI_MODEL"):
-        return os.environ["GEMINI_MODEL"]
-    try:
-        res = httpx.get(GEMINI_BASE_URL + "models", headers={"Authorization": f"Bearer {api_key}"}, timeout=15)
-        ids = [m["id"].split("/")[-1] for m in res.json().get("data", [])]
-    except Exception:
-        ids = []
-    ranked = []
-    for i in ids:
-        m = re.fullmatch(r"gemini-(\d+(?:\.\d+)?)-flash(-lite)?", i)
-        if m:
-            ranked.append((m.group(2) is not None, tuple(int(x) for x in m.group(1).split(".")), i))
-    ranked.sort(reverse=True)
-    return ranked[0][2] if ranked else "gemini-flash-lite-latest"
-
-
-def preserve_gemini_thought_signatures():
-    """Gemini 3 models return a thought signature with each tool call and reject the next request (HTTP 400)
-    unless it is sent back. mcp-agent's OpenAI client drops it, so keep it at the HTTP layer and re-attach it.
-    Newer openai releases send through httpx2 instead of httpx, so patch every HTTP client library present."""
-    signatures = {}
-    for module_name in ("httpx", "httpx2"):
-        try:
-            module = importlib.import_module(module_name)
-        except ImportError:
-            continue
-        _patch_client_send(module, signatures)
-
-
-def _patch_client_send(http, signatures):
-    original_send = http.AsyncClient.send
-
-    async def send(self, request, **kwargs):
-        if request.url.host != "generativelanguage.googleapis.com" or not request.url.path.endswith("/chat/completions"):
-            return await original_send(self, request, **kwargs)
-        body = json.loads(request.content or b"{}")
-        changed = False
-        for message in body.get("messages", []):
-            # Gemini rejects null where it expects an object ("Value is not a struct: null").
-            for key in [k for k, v in message.items() if v is None and k != "content"]:
-                del message[key]
-                changed = True
-            for call in message.get("tool_calls") or []:
-                if not call.get("extra_content"):
-                    sig = signatures.get(call.get("id"), "skip_thought_signature_validator")
-                    call["extra_content"] = {"google": {"thought_signature": sig}}
-                    changed = True
-        if changed:
-            headers = {k: v for k, v in request.headers.items() if k.lower() != "content-length"}
-            request = http.Request(request.method, request.url, headers=headers, content=json.dumps(body).encode(),
-                                    extensions=request.extensions)
-        response = await original_send(self, request, **kwargs)
-        await response.aread()
-        if response.status_code >= 400:
-            print(f"Gemini API error {response.status_code}: {response.text[:500]}", flush=True)
-            null_paths = [f"messages[{i}].{k}" for i, m in enumerate(body.get("messages", []))
-                          for k, v in m.items() if v is None]
-            null_paths += [k for k, v in body.items() if v is None]
-            print(f"Request keys: {sorted(body)}; null fields: {null_paths}", flush=True)
-            return response
-        try:
-            for choice in response.json().get("choices", []):
-                for call in (choice.get("message") or {}).get("tool_calls") or []:
-                    sig = ((call.get("extra_content") or {}).get("google") or {}).get("thought_signature")
-                    if sig and call.get("id"):
-                        signatures[call["id"]] = sig
-        except ValueError:
-            pass
-        return response
-
-    http.AsyncClient.send = send
-
-
-def build_settings():
-    """Local runs use mcp_agent.config.yaml + secrets as before; the hosted demo is configured from env vars."""
-    settings = get_settings()
-    gemini_key = os.getenv("GEMINI_API_KEY")
-    if gemini_key:
-        settings.openai.api_key = gemini_key
-        settings.openai.base_url = GEMINI_BASE_URL
-        settings.openai.default_model = pick_gemini_model(gemini_key)
-        preserve_gemini_thought_signatures()
-    settings.mcp.servers["playwright"].allowed_tools = set(BROWSER_TOOLS)
-    browser_cmd = os.getenv("PLAYWRIGHT_MCP_COMMAND")
-    if browser_cmd:
-        parts = shlex.split(browser_cmd)
-        server = settings.mcp.servers["playwright"]
-        server.command, server.args = parts[0], parts[1:]
-        # The MCP stdio client only passes a few safe variables to the server, so hand over where Chromium lives.
-        server.env = {**(server.env or {}),
-                      **{k: v for k, v in os.environ.items() if k.startswith("PLAYWRIGHT_") and k != "PLAYWRIGHT_MCP_COMMAND"}}
-    return settings
-
-
-class AgentRunner:
-    """One browser agent shared by every visitor, running on its own event loop, one task at a time."""
-
-    def __init__(self):
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, daemon=True).start()
-        self.busy = threading.Lock()
-        self.recent = deque()
-        self.settings = build_settings()
-        self.app = MCPApp(name="browser_agent", settings=self.settings)
-        self.agent = None
-        self.llm = None
-
-    @property
-    def model(self):
-        return self.settings.openai.default_model
-
-    async def _prepare(self):
-        if self.llm is None:
-            await self.app.initialize()
-            self.agent = Agent(name="browser_operator", instruction=AGENT_INSTRUCTION, server_names=["playwright"],
-                               context=self.app.context)
-            await self.agent.initialize()
-            self.llm = await self.agent.attach_llm(SafeOpenAIAugmentedLLM)
-
-    async def _run(self, message):
-        await self._prepare()
-        try:
-            # No shared history: each task starts fresh, so visitors never see each other's requests.
-            params = RequestParams(use_history=False, maxTokens=4000, max_iterations=MAX_STEPS)
-            return await asyncio.wait_for(self.llm.generate_str(message=message, request_params=params), TASK_TIMEOUT)
-        finally:
-            try:
-                await self.agent.call_tool("playwright_browser_close", {})
-            except Exception:
-                pass
-
-    def hourly_slots_left(self):
-        cutoff = time.time() - 3600
-        while self.recent and self.recent[0] < cutoff:
-            self.recent.popleft()
-        return TASKS_PER_HOUR - len(self.recent)
-
-    def run(self, message):
-        if not self.busy.acquire(blocking=False):
-            return "Another visitor's task is running right now. Please try again in a minute."
-        try:
-            if self.hourly_slots_left() <= 0:
-                return "The live demo has reached its hourly task limit. Please try again later."
-            self.recent.append(time.time())
-            future = asyncio.run_coroutine_threadsafe(self._run(message), self.loop)
-            result = future.result(TASK_TIMEOUT + 30)
-            return result or "The agent stopped without a summary (the model API returned an error). Please try again."
-        except (asyncio.TimeoutError, TimeoutError):
-            return f"The task took longer than {TASK_TIMEOUT} seconds and was stopped. Try a shorter task."
-        except Exception as err:
-            return f"Execution error: {err}"
-        finally:
-            self.busy.release()
+st.set_page_config(page_title="Browser Automation Agent", page_icon="🌐", layout="wide")
 
 
 @st.cache_resource
-def get_runner():
+def get_runner() -> AgentRunner:
     return AgentRunner()
 
 
-def has_credentials():
-    secrets_file = os.path.join(os.path.dirname(__file__), "mcp_agent.secrets.yaml")
-    return bool(os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY") or os.path.exists(secrets_file))
+def set_task(text: str) -> None:
+    st.session_state.task = text
 
 
-# Setup the UI configuration and design
-st.set_page_config(page_title="Browser Automation Agent", page_icon="🌐", layout="wide")
+def slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "results"
 
-# Header section
-st.markdown("<h1 class='main-header'>🌐 Web Browser Agent</h1>", unsafe_allow_html=True)
-st.markdown("Automate web navigation, scraping, and interactive page workflows using the Model Context Protocol.")
 
-# Sidebar helper instructions
+def render_step(step: Step, screenshot_width: int = 420) -> None:
+    text_col, image_col = st.columns([3, 2]) if step.screenshot else (st.container(), None)
+    with text_col:
+        flags = [f"`{step.server}`", f"{step.seconds:.1f}s"]
+        if step.retried:
+            flags.append("retried")
+        if step.attempt > 1:
+            flags.append(f"attempt {step.attempt}")
+        mark = "✓" if step.ok else "✗"
+        st.markdown(f"**{step.number}. {mark} {describe_step(step)}**  \n" + " · ".join(flags))
+        if step.code:
+            st.code(step.code, language="javascript")
+        if step.page_url:
+            st.caption(f"{step.page_title or 'Page'} — {step.page_url}")
+        if step.detail:
+            (st.caption if step.ok else st.warning)(step.detail)
+    if image_col is not None:
+        with image_col:
+            st.image(step.screenshot, width=screenshot_width)
+
+
+def render_table(job: Job) -> None:
+    table = job.table
+    # Values stay exactly as the agent copied them from the page (for example "12.50", "£51.77").
+    frame = pd.DataFrame(table["rows"], columns=table["columns"])
+    st.markdown(f"**{table.get('title', 'Results')}** · {len(frame)} rows")
+    st.dataframe(frame, hide_index=True, width="stretch")
+    records = [dict(zip(table["columns"], row, strict=False)) for row in table["rows"]]
+    name = slug(table.get("title", "results"))
+    left, right, _ = st.columns([1, 1, 2])
+    left.download_button("CSV", frame.to_csv(index=False).encode(), f"{name}.csv", "text/csv",
+                         icon=":material/download:", width="stretch")
+    right.download_button("JSON", json.dumps(records, indent=2, ensure_ascii=False).encode(),
+                          f"{name}.json", "application/json", icon=":material/download:", width="stretch")
+
+
+def render_result(job: Job) -> None:
+    if job.status == "failed":
+        st.error(job.error or "The task failed.")
+    tokens = job.prompt_tokens + job.completion_tokens
+    cols = st.columns(5)
+    cols[0].metric("Tool calls", len(job.steps))
+    cols[1].metric("Model calls", job.llm_calls)
+    cols[2].metric("Tokens", f"{tokens:,}" if tokens else "–")
+    cols[3].metric("Time", f"{job.seconds:.0f}s")
+    cols[4].metric("Attempts", job.attempts or 1)
+
+    names = ["Answer", f"Steps ({len(job.steps)})"]
+    if job.table:
+        names.append(f"Data ({job.table.get('row_count', len(job.table['rows']))} rows)")
+    if job.plan:
+        names.append("Plan")
+    tabs = dict(zip(names, st.tabs(names), strict=True))
+    with tabs["Answer"]:
+        st.markdown(job.answer or "_No answer._")
+    with tabs[names[1]]:
+        if not job.steps:
+            st.caption("The agent did not call any tools.")
+        for step in job.steps:
+            render_step(step)
+            st.divider()
+    if job.table:
+        with tabs[names[2]]:
+            render_table(job)
+    if job.plan:
+        with tabs["Plan"]:
+            st.markdown("\n".join(f"{i}. {s}" for i, s in enumerate(job.plan, 1)))
+
+
+def follow_live(job: Job) -> None:
+    """Show the plan and each step as it happens, then rerun to show the finished result."""
+    with st.status(STATUS_LABELS.get(job.status, "Working…"), expanded=True) as status:
+        plan_slot = st.empty()
+        steps_box = st.container()
+        shown, plan_shown = 0, False
+        while True:
+            finished = job.done
+            if job.plan and not plan_shown:
+                plan_slot.markdown("**Plan**\n\n" + "\n".join(f"{i}. {s}" for i, s in enumerate(job.plan, 1)))
+                plan_shown = True
+            steps = list(job.steps)
+            for step in steps[shown:]:
+                with steps_box:
+                    render_step(step, screenshot_width=320)
+            shown = len(steps)
+            if finished:
+                break
+            # Pass expanded each time: an update without it collapses the box in recent Streamlit versions.
+            status.update(label=f"{STATUS_LABELS.get(job.status, 'Working…')} ({job.seconds:.0f}s)", expanded=True)
+            time.sleep(0.7)
+        status.update(label="Done" if job.status == "done" else "Stopped", state="complete", expanded=False)
+    st.rerun()
+
+
+# Sidebar
 with st.sidebar:
-    st.markdown("### Suggested Operations")
+    st.markdown("### Try an example")
+    for group, examples in EXAMPLES.items():
+        st.caption(group)
+        for i, example in enumerate(examples):
+            st.button(example, key=f"ex-{group}-{i}", on_click=set_task, args=(example,), width="stretch")
+    st.markdown("### Options")
+    use_plan = st.toggle("Plan before acting", value=True, help="One model call writes a short plan first.")
+    screenshots = st.toggle("Screenshot after each browser action", value=True)
 
-    st.markdown("**Navigation**")
-    st.markdown("- Open example.com and tell me the page heading")
-
-    st.markdown("**Interactions**")
-    st.markdown("- Open wikipedia.org, search for Model Context Protocol and summarize the first paragraph")
-
-    st.markdown("**Tasks**")
-    st.markdown("- Open news.ycombinator.com and list the top 5 story titles")
-    st.markdown("- Open a public website, find a relevant article, and summarize its main points")
-
-    st.markdown("---")
-    st.markdown("Maintained by **Dhruv Mittal**")
-    st.markdown("Source attribution is documented in the README.")
-    st.caption("Under the hood: This system leverages Playwright to pilot a headless browser instance.")
-    if os.getenv("GEMINI_API_KEY"):
-        st.caption(
-            f"Live demo: one task at a time, up to {MAX_STEPS} browser steps and {TASK_TIMEOUT}s per task. "
-            "Model: Google Gemini through its OpenAI-compatible API."
+    runner = get_runner() if has_credentials() else None
+    with st.expander("Under the hood"):
+        if runner:
+            names = {"gemini": "Google Gemini", "openai": "OpenAI", "openai-compatible": "OpenAI-compatible API"}
+            st.markdown(f"**Model:** `{runner.model}` ({names.get(provider(), provider())})")
+        st.markdown(
+            "**MCP servers**\n"
+            "- `playwright`: Microsoft's Playwright MCP, a real headless Chromium\n"
+            "- `webdata`: this project's own MCP server: fetch_page, extract_tables, extract_links, calculate, "
+            "save_table"
         )
+        if runner and runner.tools:
+            st.caption(f"Tools the agent can call: {sum(len(t) for t in runner.tools.values())}")
+        st.caption(
+            f"Limits: one task at a time, up to {MAX_STEPS} model turns and {TASK_TIMEOUT}s per task. "
+            "Unsafe browser tools (running code, uploading files) are switched off, and the webdata server "
+            "refuses private and internal addresses."
+        )
+    st.markdown(f"Maintained by **Dhruv Mittal** · [Source on GitHub]({REPO_URL})")
 
-# Text area for user instructions
-command_prompt = st.text_area(
-    "Specify Actions",
-    max_chars=MAX_PROMPT_CHARS,
-    placeholder="Describe what you want the browser agent to do...",
+# Main column
+st.title("🌐 Web Browser Agent")
+st.markdown(
+    "Describe a task in plain English. The agent plans it, drives a real browser through the **Model Context "
+    "Protocol**, and shows every step it takes, with screenshots."
 )
 
-if "is_processing" not in st.session_state:
-    st.session_state.is_processing = False
-if "last_result" not in st.session_state:
-    st.session_state.last_result = None
 if "task_times" not in st.session_state:
     st.session_state.task_times = []
 
+task = st.text_area("Task", key="task", max_chars=MAX_PROMPT_CHARS, height=90,
+                    placeholder="For example: Give me a table of the first 10 books on books.toscrape.com")
+job = runner.get(st.session_state.get("job_id")) if runner else None
+running = job is not None and not job.done
 
-def trigger_execution():
-    st.session_state.is_processing = True
-
-
-# Action button
-st.button(
-    "🚀 Execute Command",
-    type="primary",
-    use_container_width=True,
-    disabled=st.session_state.is_processing or not command_prompt.strip(),
-    on_click=trigger_execution,
-)
-
-# Handle running request
-if st.session_state.is_processing:
+if st.button("Run task", type="primary", disabled=running or not task.strip()):
     now = time.time()
     st.session_state.task_times = [t for t in st.session_state.task_times if t > now - 3600]
-    if not has_credentials():
-        result = (
-            "Authentication required: Set the OPENAI_API_KEY environment variable "
-            "or populate mcp_agent.secrets.yaml in the project directory."
-        )
+    if runner is None:
+        st.error("No model credentials: set GEMINI_API_KEY or OPENAI_API_KEY, or create mcp_agent.secrets.yaml.")
     elif len(st.session_state.task_times) >= TASKS_PER_SESSION:
-        result = "You have reached the task limit for this hour. Please try again later."
+        st.warning("You have reached the task limit for this hour. Please try again later.")
     else:
-        st.session_state.task_times.append(now)
-        with st.spinner("Automating browser actions... this can take up to a couple of minutes."):
-            result = get_runner().run(command_prompt.strip())
-    st.session_state.last_result = result
-    st.session_state.is_processing = False
-    st.rerun()
+        started = runner.start(task.strip(), use_plan=use_plan, screenshots=screenshots)
+        if isinstance(started, str):
+            st.warning(started)
+        else:
+            st.session_state.task_times.append(now)
+            st.session_state.job_id = started.id
+            st.rerun()  # redraw with the Run button disabled while the job runs
 
-# Output section
-if st.session_state.last_result:
-    st.markdown("### Execution Summary")
-    st.markdown(st.session_state.last_result)
+if job is not None:
+    st.markdown(f"**Task:** {job.task}")
+    if running:
+        follow_live(job)
+    else:
+        render_result(job)
 else:
-    st.markdown(
-        """<div style='padding: 20px; background-color: #f0f2f6; color: #1f2430; border-radius: 10px;'>
-        <h4 style='color: #1f2430;'>Quick Start Guide:</h4>
-        <ol>
-            <li>Input your instructions for the browsing agent (or pick one from the sidebar)</li>
-            <li>Click 'Execute Command' to begin the workflow</li>
-            <li>Read the agent's Markdown summary under Execution Summary</li>
-        </ol>
-        <p><strong>System Features:</strong></p>
-        <ul>
-            <li>Active browser navigation via Playwright</li>
-            <li>Interactive elements interaction (click, text inputs, scrolls)</li>
-            <li>Specific area/element screenshot capabilities</li>
-            <li>Web page parsing and text extraction</li>
-            <li>Multi-step process orchestration</li>
-        </ul>
-        </div>""",
-        unsafe_allow_html=True,
-    )
-
-# Page footer
-st.markdown("---")
-st.markdown("Maintained and customized by **Dhruv Mittal**")
-st.write("Powered by Streamlit, and MCP Agent Orchestrator ❤️")
+    with st.container(border=True):
+        st.markdown(
+            "**How it works**\n"
+            "1. A planner turns your task into a few concrete steps.\n"
+            "2. The agent carries them out with two MCP servers: Playwright for the browser (open, click, type, "
+            "read) and this project's `webdata` server for fast page fetching, table extraction, exact maths and "
+            "saving results.\n"
+            "3. You see every step as it happens, then the answer, and a table you can download when you asked "
+            "for data."
+        )
