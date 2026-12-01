@@ -104,6 +104,19 @@ python -m evals.run_evals --no-plan  # without it, for comparison
 The [Evals workflow](.github/workflows/evals.yml) runs both on GitHub Actions when started by hand. Results are
 written to [`evals/results/`](evals/results/).
 
+Latest run (1 December 2026, `gemini-3.5-flash-lite`, free tier):
+
+| Planner | Passed | Median tool calls | Median model calls | Median time per task | Tokens for all 18 tasks |
+| --- | --- | --- | --- | --- | --- |
+| on | **18/18** | 3 | 5 | 6.6 s | 330k |
+| off | **18/18** | 3 | 4 | 3.9 s | 291k |
+
+The first run the same day passed 11/18 with the planner and 13/18 without it. Most failures were the free tier's
+per-minute rate limit, and in one run the model signed in to the demo account despite its instructions. Those two
+findings led to waiting out rate limits and to the password-field guard described under Security. On this suite
+the planner does not change the success rate; it costs one model call per task and gives the user a plan to read
+before the agent acts.
+
 ## Security
 
 The agent is driven by prompts from anyone who opens the demo, so it is built to be safe with untrusted input:
