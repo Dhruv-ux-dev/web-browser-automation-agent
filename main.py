@@ -10,6 +10,7 @@ from collections import deque
 
 import httpx
 import streamlit as st
+from mcp.types import CallToolResult, TextContent
 
 from mcp_agent.app import MCPApp
 from mcp_agent.agents.agent import Agent
@@ -35,6 +36,28 @@ AGENT_INSTRUCTION = """You are a web automation assistant capable of controlling
     - Never enter passwords, payment details or personal data, and never submit forms that buy, post or send anything.
 
 Provide a summary report once the instructions have been carried out."""
+
+# Browser tools the agent may use. Playwright MCP also offers tools that run arbitrary code in the server process
+# (browser_run_code_unsafe), upload local files (browser_file_upload) or write files, so those stay off.
+BROWSER_TOOLS = {
+    "browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_click", "browser_type",
+    "browser_press_key", "browser_select_option", "browser_hover", "browser_wait_for", "browser_find",
+    "browser_fill_form", "browser_handle_dialog", "browser_tabs",
+}
+
+
+class SafeOpenAIAugmentedLLM(OpenAIAugmentedLLM):
+    """mcp-agent's allowed_tools only hides tools from the model; a namespaced call such as
+    'playwright_browser_run_code_unsafe' would still reach the server. Enforce the allowlist on every call."""
+
+    async def call_tool(self, request, tool_call_id=None):
+        name = request.params.name
+        local = name[len("playwright_"):] if name.startswith("playwright_") else name
+        if local not in BROWSER_TOOLS:
+            return CallToolResult(isError=True, content=[TextContent(type="text", text=f"Tool '{name}' is not available.")])
+        if request.params.arguments:
+            request.params.arguments.pop("filename", None)
+        return await super().call_tool(request, tool_call_id)
 
 
 def pick_gemini_model(api_key: str) -> str:
@@ -121,6 +144,7 @@ def build_settings():
         settings.openai.base_url = GEMINI_BASE_URL
         settings.openai.default_model = pick_gemini_model(gemini_key)
         preserve_gemini_thought_signatures()
+    settings.mcp.servers["playwright"].allowed_tools = set(BROWSER_TOOLS)
     browser_cmd = os.getenv("PLAYWRIGHT_MCP_COMMAND")
     if browser_cmd:
         parts = shlex.split(browser_cmd)
@@ -155,7 +179,7 @@ class AgentRunner:
             self.agent = Agent(name="browser_operator", instruction=AGENT_INSTRUCTION, server_names=["playwright"],
                                context=self.app.context)
             await self.agent.initialize()
-            self.llm = await self.agent.attach_llm(OpenAIAugmentedLLM)
+            self.llm = await self.agent.attach_llm(SafeOpenAIAugmentedLLM)
 
     async def _run(self, message):
         await self._prepare()
