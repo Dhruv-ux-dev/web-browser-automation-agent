@@ -44,7 +44,8 @@ How to work:
 - For static pages (articles, docs, listings, tables) prefer webdata_fetch_page, webdata_extract_tables and
   webdata_extract_links: they are much faster than the browser.
 - Use the browser for pages that need JavaScript, clicks, typing, selecting options or several pages. Read the page
-  with playwright_browser_snapshot before you click, and use the element refs from the latest snapshot.
+  with playwright_browser_snapshot before you click. To click, type or select, pass `target` = the element's ref
+  from the latest snapshot (for example "e12", the value inside [ref=...]) and `element` = a short description.
 - Use webdata_calculate for every total, average, difference or percentage instead of doing the maths yourself.
 - When the user asks for a list, table, comparison or data, call webdata_save_table once with the final rows.
 - If a tool fails, try a different approach (another element, the webdata tools, another page) instead of
