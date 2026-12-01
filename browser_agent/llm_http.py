@@ -2,7 +2,9 @@
 
 1. Usage: every chat-completion response reports its token usage to an observer, so each job can show how many
    model calls and tokens it took, whichever provider is behind the OpenAI-compatible API.
-2. Gemini compatibility. Gemini 3 models return a thought signature with each tool call and reject the next request
+2. Rate limits: a 429 response is retried after the delay the provider asks for (Gemini's free tier allows only a
+   few requests per minute), unless the daily quota is used up.
+3. Gemini compatibility. Gemini 3 models return a thought signature with each tool call and reject the next request
    (HTTP 400) unless it is sent back, and they reject null where they expect an object. mcp-agent's OpenAI client
    drops the signature and sends some null fields, so the request body is fixed here before it leaves.
 
@@ -11,22 +13,29 @@ Newer openai releases send requests through httpx2 instead of httpx, so both are
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
+import re
 from collections.abc import Callable
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
 SKIP_SIGNATURE = "skip_thought_signature_validator"
 
+RATE_LIMIT_RETRIES = 3
+MIN_WAIT, MAX_WAIT, DEFAULT_WAIT = 1.0, 60.0, 20.0
+
 UsageObserver = Callable[[int, int], None]
 ErrorObserver = Callable[[int, str], None]
+WaitObserver = Callable[[float], None]
 
-_observers: dict[str, Callable | None] = {"usage": None, "error": None}
+_observers: dict[str, Callable | None] = {"usage": None, "error": None, "wait": None}
 _signatures: dict[str, str] = {}
 
 
-def set_observers(usage: UsageObserver | None = None, error: ErrorObserver | None = None) -> None:
-    _observers["usage"], _observers["error"] = usage, error
+def set_observers(usage: UsageObserver | None = None, error: ErrorObserver | None = None,
+                  wait: WaitObserver | None = None) -> None:
+    _observers["usage"], _observers["error"], _observers["wait"] = usage, error, wait
 
 
 def fix_gemini_body(body: dict) -> bool:
@@ -56,6 +65,23 @@ def remember_signatures(payload: dict) -> None:
                 _signatures[call["id"]] = signature
 
 
+def retry_delay(status: int, body: str, headers) -> float | None:
+    """Seconds to wait before retrying a rate-limited request, or None when waiting will not help
+    (not a 429, or the daily quota is used up)."""
+    if status != 429 or "PerDay" in body:
+        return None
+    match = (re.search(r'"retryDelay":\s*"(\d+(?:\.\d+)?)s"', body)
+             or re.search(r"retry in (\d+(?:\.\d+)?)\s*s", body, re.I))
+    if match:
+        seconds = float(match.group(1))
+    else:
+        try:
+            seconds = float(headers.get("retry-after", DEFAULT_WAIT))
+        except (TypeError, ValueError):
+            seconds = DEFAULT_WAIT
+    return min(max(seconds, MIN_WAIT), MAX_WAIT)
+
+
 def _report(response_status: int, payload: dict | None, text: str) -> None:
     if response_status >= 400:
         if _observers["error"]:
@@ -81,8 +107,16 @@ def _patch(http) -> None:
                 headers = {k: v for k, v in request.headers.items() if k.lower() != "content-length"}
                 request = http.Request(request.method, request.url, headers=headers,
                                        content=json.dumps(body).encode(), extensions=request.extensions)
-        response = await original_send(self, request, **kwargs)
-        await response.aread()
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            response = await original_send(self, request, **kwargs)
+            await response.aread()
+            delay = retry_delay(response.status_code, response.text, response.headers)
+            if delay is None or attempt == RATE_LIMIT_RETRIES:
+                break
+            print(f"Model API rate limit; retrying in {delay:.0f}s", flush=True)
+            if _observers["wait"]:
+                _observers["wait"](delay)
+            await asyncio.sleep(delay)
         payload = None
         try:
             payload = response.json()

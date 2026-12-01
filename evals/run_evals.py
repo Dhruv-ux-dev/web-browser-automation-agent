@@ -85,7 +85,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--no-plan", action="store_true", help="run without the planner")
     parser.add_argument("--only", help="comma-separated task ids")
-    parser.add_argument("--delay", type=float, default=5.0, help="seconds to wait between tasks (rate limits)")
+    parser.add_argument("--delay", type=float, default=12.0, help="seconds to wait between tasks (rate limits)")
     parser.add_argument("--out", default=str(ROOT / "results"), help="directory for the results files")
     args = parser.parse_args()
 

@@ -154,7 +154,8 @@ def follow_live(job: Job) -> None:
             if finished:
                 break
             # Pass expanded each time: an update without it collapses the box in recent Streamlit versions.
-            status.update(label=f"{STATUS_LABELS.get(job.status, 'Working…')} ({job.seconds:.0f}s)", expanded=True)
+            label = job.note or STATUS_LABELS.get(job.status, "Working…")
+            status.update(label=f"{label} ({job.seconds:.0f}s)", expanded=True)
             time.sleep(0.7)
         status.update(label="Done" if job.status == "done" else "Stopped", state="complete", expanded=False)
     st.rerun()

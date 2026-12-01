@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import re
 import threading
 import time
 import uuid
@@ -60,9 +61,39 @@ TRANSIENT_ERRORS = ("timeout", "timed out", "target closed", "net::err_", "econn
 KEEP_JOBS = 20
 KEEP_SCREENSHOTS_FOR = 5
 
+# Typing guard: the agent never enters passwords, one-time codes or card details, even if the model ignores its
+# instructions. Fields are checked by their description and by the page's own markup.
+TYPING_TOOLS = {"browser_type", "browser_fill_form"}
+SENSITIVE_WORDS = re.compile(
+    r"password|passcode|passphrase|\bpin\b|one[- ]time (?:code|password)|\botp\b|card number|credit card|debit card|\bcvv\b|\bcvc\b|security code",
+    re.I,
+)
+SENSITIVE_FIELD_CHECK = "(el) => el.type === 'password' || /password|one-time-code|cc-/.test(el.autocomplete || '')"
+REFUSAL = ("Refused: this field asks for a password, a one-time code or payment details. The agent never enters "
+           "these. Do not try another way of entering it; tell the user you cannot sign in or pay for them.")
+
 
 def error_result(text: str) -> CallToolResult:
     return CallToolResult(isError=True, content=[TextContent(type="text", text=text)])
+
+
+def typed_fields(tool: str, args: dict) -> list[dict]:
+    """The fields a typing call would fill: browser_type has one, browser_fill_form a list (text boxes only)."""
+    if tool == "browser_type":
+        return [args]
+    if tool == "browser_fill_form":
+        return [f for f in args.get("fields") or [] if isinstance(f, dict) and f.get("type", "textbox") == "textbox"]
+    return []
+
+
+def redacted(tool: str, args: dict) -> dict:
+    """A copy of the arguments with typed values hidden, for steps the guard refused."""
+    if tool == "browser_type":
+        return {**args, "text": "••••••"}
+    if tool == "browser_fill_form":
+        return {**args, "fields": [{**f, "value": "••••••"} if isinstance(f, dict) else f
+                                   for f in args.get("fields") or []]}
+    return args
 
 
 def table_from_result(result) -> dict | None:
@@ -102,6 +133,10 @@ class TracingLLM(OpenAIAugmentedLLM):
             self._browser_lock = asyncio.Lock()
         lock = self._browser_lock if server == "playwright" else contextlib.nullcontext()
         async with lock:
+            if server == "playwright" and tool in TYPING_TOOLS and await self._sensitive(tool, args):
+                self._record(server, tool, redacted(tool, args), ok=False, seconds=0.0,
+                             detail="Blocked: the agent does not enter passwords, one-time codes or payment details.")
+                return error_result(REFUSAL)
             started = time.monotonic()
             result = await super().call_tool(request, tool_call_id)
             retried = False
@@ -115,6 +150,26 @@ class TracingLLM(OpenAIAugmentedLLM):
                     and self.job is not None and self.job.screenshots):
                 step.screenshot = await self._screenshot()
         return result
+
+    async def _sensitive(self, tool: str, args: dict) -> bool:
+        """True if any field this call would type into is a password, one-time-code or card field."""
+        for field in typed_fields(tool, args):
+            described = " ".join(str(field.get(key, "")) for key in ("element", "name"))
+            if SENSITIVE_WORDS.search(described):
+                return True
+            target = field.get("target")
+            if not target:
+                continue
+            try:
+                check = await self.agent.call_tool(
+                    "playwright_browser_evaluate",
+                    {"element": "form field", "target": str(target), "function": SENSITIVE_FIELD_CHECK},
+                )
+            except Exception:
+                continue
+            if not check.isError and re.search(r"### Result\s*\n\s*true\b", result_text(check)):
+                return True
+        return False
 
     def _record(self, server, tool, args, ok, seconds, detail="", retried=False, result=None) -> Step | None:
         job = self.job
@@ -280,7 +335,10 @@ class AgentRunner:
         def on_error(status: int, text: str) -> None:
             api_error["text"] = f"model API error {status}: {' '.join(text.split())[:200]}"
 
-        llm_http.set_observers(usage=job.add_usage, error=on_error)
+        def on_wait(seconds: float) -> None:
+            job.note = f"The model's rate limit was reached; retrying in {seconds:.0f}s…"
+
+        llm_http.set_observers(usage=job.add_usage, error=on_error, wait=on_wait)
         plan =await self._plan(job) if job.use_plan else None
         job.wants_table = bool(plan and plan.output == "table") or wants_table(job.task)
 

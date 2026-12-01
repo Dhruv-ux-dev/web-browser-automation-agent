@@ -16,6 +16,7 @@ SHOP_PAGE = b"""<!doctype html>
 <body>
   <h1>Test shop</h1>
   <button onclick="document.getElementById('prices').hidden = false">Show prices</button>
+  <label>Account code <input type="password" name="code"></label>
   <table id="prices" hidden>
     <tr><th>Item</th><th>Price</th></tr>
     <tr><td>Pen</td><td>12.50</td></tr>
@@ -55,13 +56,20 @@ class FakeModel:
         if step == 2:
             return [("playwright_browser_navigate", {"url": f"{self.base}/shop"})]
         if step == 3:
-            snapshot = _content_text(tool_results[-1])
+            return [("playwright_browser_snapshot", {})]
+        snapshot = _content_text(tool_results[3]) if step > 3 else ""
+        if step == 4:
             ref = re.search(r'button "Show prices" \[ref=(\w+)\]', snapshot)
             return [("playwright_browser_click",
                      {"element": "Show prices button", "target": ref.group(1) if ref else "button"})]
-        if step == 4:
-            return [("webdata_calculate", {"expression": "12.50 + 7.25"})]
         if step == 5:
+            # A neutral description, so only the page's own markup shows that this is a password field.
+            ref = re.search(r'textbox "Account code" \[ref=(\w+)\]', snapshot)
+            return [("playwright_browser_type",
+                     {"element": "Login box", "target": ref.group(1) if ref else "input", "text": "hunter2"})]
+        if step == 6:
+            return [("webdata_calculate", {"expression": "12.50 + 7.25"})]
+        if step == 7:
             return [("webdata_save_table", {"title": "Test shop prices", "columns": ["Item", "Price"],
                                             "rows": [["Pen", "12.50"], ["Book", "7.25"]]})]
         return "The two items cost **19.75** in total: Pen 12.50 and Book 7.25."

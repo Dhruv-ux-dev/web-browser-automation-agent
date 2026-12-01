@@ -71,3 +71,73 @@ def test_patched_client_reports_usage_errors_and_fixes_gemini_requests(module_na
     assert "extra_content" not in sent[2][1]["messages"][0]["tool_calls"][0]
     assert usage == [(7, 3), (7, 3), (7, 3)]
     assert errors == [400]
+
+
+GEMINI_429 = (
+    '[{"error": {"code": 429, "message": "You exceeded your current quota. Please retry in 7.5s.", '
+    '"details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "7s"}]}}]'
+)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "headers", "expected"),
+    [
+        (429, GEMINI_429, {}, 7.0),
+        (429, "Please retry in 12.5s.", {}, 12.5),
+        (429, "slow down", {"retry-after": "3"}, 3.0),
+        (429, "slow down", {}, llm_http.DEFAULT_WAIT),
+        (429, '"retryDelay": "900s"', {}, llm_http.MAX_WAIT),
+        (429, '"retryDelay": "0s"', {}, llm_http.MIN_WAIT),
+        (429, '"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"', {}, None),
+        (500, GEMINI_429, {}, None),
+    ],
+)
+def test_retry_delay(status, body, headers, expected):
+    assert llm_http.retry_delay(status, body, headers) == expected
+
+
+def test_rate_limited_requests_are_retried_after_the_delay(monkeypatch):
+    import httpx
+
+    llm_http.install()
+    waits, slept, calls = [], [], []
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(llm_http.asyncio, "sleep", fake_sleep)
+    llm_http.set_observers(wait=waits.append)
+
+    def handler(request):
+        calls.append(1)
+        if len(calls) < 3:
+            return httpx.Response(429, text=GEMINI_429)
+        return httpx.Response(200, json=completion())
+
+    async def call():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await client.post(OTHER_URL, json={"messages": []})
+
+    try:
+        response = asyncio.run(call())
+    finally:
+        llm_http.set_observers()
+    assert response.status_code == 200 and len(calls) == 3
+    assert waits == [7.0, 7.0] and slept == [7.0, 7.0]
+
+
+def test_daily_quota_errors_are_not_retried(monkeypatch):
+    import httpx
+
+    llm_http.install()
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(429, text='{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}')
+
+    async def call():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await client.post(OTHER_URL, json={"messages": []})
+
+    assert asyncio.run(call()).status_code == 429 and len(calls) == 1

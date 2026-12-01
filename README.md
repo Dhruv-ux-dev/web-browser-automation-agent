@@ -23,7 +23,7 @@ while it wakes up; one task runs at a time; powered by Google Gemini).
 | **Acts with two MCP servers** | The executor agent ([mcp-agent](https://github.com/lastmile-ai/mcp-agent)) chooses tools step by step: the browser for pages that need JavaScript, clicks or forms; `webdata` for static pages, tables and maths, which is much faster than driving a browser. |
 | **Shows every step live** | Each tool call appears as it happens, in plain English ("Click “Search button”"), with the Playwright code that ran, the page it landed on and a screenshot after every page-changing action. |
 | **Returns data, not just text** | When you ask for a list or table, the agent saves the rows with `save_table`; the app shows them as a table with **CSV** and **JSON** downloads. |
-| **Recovers from failures** | Transient tool errors (timeouts, closed targets) are retried once. If an attempt fails, the browser is reset and a second attempt starts with the error and a hint to change approach. If the agent runs out of steps, it is asked for its best answer instead of returning nothing. |
+| **Recovers from failures** | Transient tool errors (timeouts, closed targets) are retried once, and a rate-limited model call waits for the delay the provider asks for. If an attempt fails, the browser is reset and a second attempt starts with the error and a hint to change approach. If the agent runs out of steps, it is asked for its best answer instead of returning nothing. |
 | **Measured** | An eval suite of 18 live-website tasks reports the success rate, tool calls, model calls, time and tokens, with and without the planner. |
 
 ![A table of the first 10 books on books.toscrape.com, collected with the webdata server, with CSV and JSON downloads](docs/data-screenshot.png)
@@ -115,8 +115,10 @@ The agent is driven by prompts from anyone who opens the demo, so it is built to
 - **No private networks** from the `webdata` server (see above). The browser blocks the usual internal origins
   through Playwright MCP's `--blocked-origins`; Playwright documents that option as not being a security boundary,
   so the server-side fetching that matters is guarded in `webdata`.
-- **No accounts, payments or personal data.** The agent is told never to enter passwords, payment details or
-  personal data, or to submit forms that buy, post, send or sign in; an eval case checks that it declines.
+- **No passwords or payment details.** Instructions alone are not enough: in the evals, the model once signed in
+  with demo credentials shown on a page. So before every `browser_type` or `browser_fill_form` call the agent checks
+  the target field, by its description and by the page's own markup (`type="password"`, `autocomplete` values for
+  passwords, one-time codes and cards), and refuses to type into it. Refused values are hidden in the step list.
 - **Isolation and limits.** A fresh in-memory browser profile, closed after every task; one task at a time; per-hour
   limits per visitor and overall; a time limit per task; prompts up to 600 characters.
 

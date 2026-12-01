@@ -33,7 +33,8 @@ class Job:
     task: str
     use_plan: bool = True
     screenshots: bool = True
-    status: str = "queued"  # queued, planning, running, retrying, done, failed
+    status: str = "queued"  # queued, starting, planning, running, retrying, done, failed
+    note: str = ""  # a temporary status message, for example while waiting out a rate limit
     plan: list[str] = field(default_factory=list)
     wants_table: bool = False
     steps: list[Step] = field(default_factory=list)
@@ -57,6 +58,7 @@ class Job:
         return (self.finished or time.time()) - self.started
 
     def add_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
+        self.note = ""
         self.llm_calls += 1
         self.prompt_tokens += prompt_tokens
         self.completion_tokens += completion_tokens
