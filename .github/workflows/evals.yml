@@ -22,12 +22,12 @@ jobs:
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       PLAYWRIGHT_MCP_COMMAND: playwright-mcp --headless --isolated --no-sandbox --browser chromium --output-dir /tmp/playwright-output --blocked-origins http://localhost;http://127.0.0.1;http://0.0.0.0;http://169.254.169.254;http://metadata.google.internal
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Install Playwright MCP and Chromium
@@ -43,7 +43,7 @@ jobs:
       - name: Add the results to the job summary
         if: always()
         run: cat evals/results/*.md >> "$GITHUB_STEP_SUMMARY" || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: eval-results

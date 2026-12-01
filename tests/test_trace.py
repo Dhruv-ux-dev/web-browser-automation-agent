@@ -85,6 +85,8 @@ def test_summarize_webdata_result():
     )
     assert summarize_webdata_result("save_table", '{"message": "Saved 3 rows."}') == "Saved 3 rows."
     assert summarize_webdata_result("calculate", "155.61") == "155.61"
+    page = "URL: http://books.toscrape.com/\nHTTP status: 200\nTitle: All products\n\n### A Light in the ...\n£51.77"
+    assert summarize_webdata_result("fetch_page", page) == "HTTP 200 · “All products” · 29 characters of text"
 
 
 def test_short_args_truncates():

@@ -96,6 +96,13 @@ def parse_playwright_result(text: str) -> dict:
 
 
 def summarize_webdata_result(tool: str, text: str) -> str:
+    if tool == "fetch_page":
+        status = re.search(r"^HTTP status: (\d+)$", text, re.M)
+        title = re.search(r"^Title: (.*)$", text, re.M)
+        body = text.split("\n\n", 1)[1] if "\n\n" in text else ""
+        parts = [f"HTTP {status.group(1)}" if status else "", f"“{title.group(1).strip()}”" if title else "",
+                 f"{len(body):,} characters of text"]
+        return " · ".join(p for p in parts if p)
     try:
         data = json.loads(text)
     except ValueError:

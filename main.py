@@ -65,6 +65,11 @@ def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "results"
 
 
+def plain(text: str) -> str:
+    """Escape Markdown (and $, which Streamlit renders as maths) so page text shows exactly as it is."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~$])", r"\\\1", text)
+
+
 def render_step(step: Step, screenshot_width: int = 420) -> None:
     text_col, image_col = st.columns([3, 2]) if step.screenshot else (st.container(), None)
     with text_col:
@@ -74,13 +79,13 @@ def render_step(step: Step, screenshot_width: int = 420) -> None:
         if step.attempt > 1:
             flags.append(f"attempt {step.attempt}")
         mark = "✓" if step.ok else "✗"
-        st.markdown(f"**{step.number}. {mark} {describe_step(step)}**  \n" + " · ".join(flags))
+        st.markdown(f"**{step.number}. {mark} {plain(describe_step(step))}**  \n" + " · ".join(flags))
         if step.code:
             st.code(step.code, language="javascript")
         if step.page_url:
-            st.caption(f"{step.page_title or 'Page'} — {step.page_url}")
+            st.caption(f"{plain(step.page_title or 'Page')} — {step.page_url}")
         if step.detail:
-            (st.caption if step.ok else st.warning)(step.detail)
+            (st.caption if step.ok else st.warning)(plain(step.detail))
     if image_col is not None:
         with image_col:
             st.image(step.screenshot, width=screenshot_width)
@@ -119,7 +124,8 @@ def render_result(job: Job) -> None:
         names.append("Plan")
     tabs = dict(zip(names, st.tabs(names), strict=True))
     with tabs["Answer"]:
-        st.markdown(job.answer or "_No answer._")
+        # Keep the model's Markdown (tables, bold) but stop "$5 ... $10" from rendering as maths.
+        st.markdown(job.answer.replace("$", "\\$") if job.answer else "_No answer._")
     with tabs[names[1]]:
         if not job.steps:
             st.caption("The agent did not call any tools.")
