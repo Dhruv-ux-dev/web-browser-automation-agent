@@ -189,7 +189,7 @@ class AgentRunner:
             return await asyncio.wait_for(self.llm.generate_str(message=message, request_params=params), TASK_TIMEOUT)
         finally:
             try:
-                await self.agent.call_tool("browser_close", {}, server_name="playwright")
+                await self.agent.call_tool("playwright_browser_close", {})
             except Exception:
                 pass
 
