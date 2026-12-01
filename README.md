@@ -1,128 +1,225 @@
 # Web Browser Automation Agent
 
-An interactive Streamlit application that accepts natural-language instructions and uses an MCP-connected Playwright browser agent to navigate pages, interact with elements, and summarize information.
+[![CI](https://github.com/Dhruv-ux-dev/web-browser-automation-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Dhruv-ux-dev/web-browser-automation-agent/actions/workflows/ci.yml)
 
-**Live demo:** https://mcp-browser-agent-1j75.onrender.com (free hosting, so the first load can take about a minute while it wakes up; one task runs at a time, powered by Google Gemini).
+An AI agent that carries out web tasks in a real browser. You describe a task in plain English; a planner breaks it
+into steps; the agent carries them out through two **Model Context Protocol (MCP)** servers, and you watch every
+step, with the Playwright code it ran and a screenshot, before you read the answer or download the data it collected.
 
-**Maintained and customized by Dhruv Mittal.** This repository adapts an existing browser-automation example; see [Acknowledgements](#acknowledgements) for source attribution.
+- **Playwright MCP** (Microsoft): a real headless Chromium the agent can navigate, read, click and type in.
+- **webdata** (built in this repo): an MCP server for fast page fetching, HTML table and link extraction, exact
+  arithmetic and saving results as a downloadable table, with a guard that keeps it off private networks.
 
-![Web Browser Agent app: a task typed into "Specify Actions", ready to run with Execute Command](docs/app-screenshot.png)
+**Live demo:** https://mcp-browser-agent-1j75.onrender.com (free hosting, so the first load can take about a minute
+while it wakes up; one task runs at a time; powered by Google Gemini).
 
-## How it works
+![Web Browser Agent: the plan, each step with its Playwright code and screenshot, and the answer](docs/app-screenshot.png)
+
+## What it does
+
+| | |
+| --- | --- |
+| **Plans first** | One model call turns the task into 1–5 concrete steps and decides whether the user wants a table or a text answer. The plan is shown before the agent starts. |
+| **Acts with two MCP servers** | The executor agent ([mcp-agent](https://github.com/lastmile-ai/mcp-agent)) chooses tools step by step: the browser for pages that need JavaScript, clicks or forms; `webdata` for static pages, tables and maths, which is much faster than driving a browser. |
+| **Shows every step live** | Each tool call appears as it happens, in plain English ("Click “Search button”"), with the Playwright code that ran, the page it landed on and a screenshot after every page-changing action. |
+| **Returns data, not just text** | When you ask for a list or table, the agent saves the rows with `save_table`; the app shows them as a table with **CSV** and **JSON** downloads. |
+| **Recovers from failures** | Transient tool errors (timeouts, closed targets) are retried once. If an attempt fails, the browser is reset and a second attempt starts with the error and a hint to change approach. If the agent runs out of steps, it is asked for its best answer instead of returning nothing. |
+| **Measured** | An eval suite of 18 live-website tasks reports the success rate, tool calls, model calls, time and tokens, with and without the planner. |
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    U([You]) -->|plain-English task| UI[Streamlit app<br/>main.py]
-    UI --> A[mcp-agent<br/>browser_operator]
-    A <-->|decides next step| L[OpenAI model<br/>or Ollama]
-    A <-->|MCP tool calls| P[Playwright MCP server<br/>npx @playwright/mcp]
-    P <--> B[(Headless<br/>browser)]
-    A -->|Markdown summary| UI
+    U([You]) -->|task| UI[Streamlit UI<br/>main.py]
+    UI -->|start job, poll steps| R[AgentRunner<br/>browser_agent/runner.py]
+    R -->|1 plan| PL[Planner<br/>one model call]
+    R -->|2 act| EX[Executor agent<br/>mcp-agent tool loop]
+    EX <-->|chat and tool calls| M[Gemini or any<br/>OpenAI-compatible model]
+    EX <-->|MCP over stdio| PW[Playwright MCP<br/>headless Chromium]
+    EX <-->|MCP over stdio| WD[webdata MCP server<br/>webdata/server.py]
+    EX -->|steps, screenshots, table| R
 ```
 
-1. You describe a task in the Streamlit app.
-2. The agent sends it to the language model along with the browser tools exposed by the Playwright MCP server (navigate, click, type, snapshot, screenshot, and more).
-3. The model chooses tools step by step; the agent runs each one in the browser and feeds the result back.
-4. When the task is done, the model writes a Markdown summary that appears under **Execution Summary**.
+- `main.py`: the Streamlit UI. It starts a job and follows it live, so a page refresh or a closed tab never leaves a
+  half-finished task holding the browser.
+- `browser_agent/runner.py`: runs jobs one at a time on its own event loop. `TracingLLM` wraps every tool call:
+  it enforces the tool allowlist, runs browser calls one at a time, retries transient errors and records each step
+  with a screenshot.
+- `browser_agent/planning.py`: the planner prompt and a tolerant parser for its JSON reply.
+- `browser_agent/llm_http.py`: counts model calls and tokens for any provider, and makes Gemini's
+  OpenAI-compatible API work with mcp-agent (it re-attaches Gemini's tool-call thought signatures and drops null
+  fields Gemini rejects).
+- `webdata/`: the MCP server and its parts: `fetch.py` (guarded fetching), `extract.py` (HTML to text, tables and
+  links), `calc.py` (arithmetic without `eval`) and `tables.py`.
 
-## Features
+## The webdata MCP server
 
-- Natural-language instructions for browser tasks
-- Page navigation, scrolling, clicking, and form interaction through Playwright MCP
-- Web-page content extraction and Markdown summaries
-- Multi-step browsing workflows
-- Streamlit interface for submitting tasks and viewing results
-- OpenAI model configuration, with an optional OpenAI-compatible local endpoint such as Ollama
+| Tool | What it does |
+| --- | --- |
+| `fetch_page(url, max_chars)` | Fetches a static page and returns its title and readable text, with headings, lists and table rows kept and scripts, navigation and footers dropped. |
+| `extract_tables(url, max_tables, max_rows)` | Returns the page's HTML data tables as JSON. Expands `rowspan`/`colspan`, merges multi-row headers (`City proper / Population`) and strips Wikipedia-style footnote markers. |
+| `extract_links(url, contains, limit)` | Lists unique absolute links, optionally only those whose text or URL contains a word. |
+| `calculate(expression)` | Exact arithmetic (`51.77 + 53.74`, `avg([4.5, 3.9])`, `round(129 * 0.85, 2)`) by walking the expression's syntax tree; names, attributes and calls other than a few maths functions are refused. |
+| `save_table(title, columns, rows)` | Validates and normalizes the final results so the app can show and download them. |
 
-## Requirements
+Every fetch is guarded against server-side request forgery: only `http`/`https`, no credentials in URLs, every
+address the host resolves to must be a public internet address, each redirect hop is checked again, and the address
+of the actual connection is verified before the body is read, so a DNS answer that changes after the check
+(DNS rebinding) cannot reach an internal service. Responses are limited to text or HTML and 2 MB.
 
-- Python **3.10 or newer**
-- Node.js and npm (used to launch `@playwright/mcp` through `npx`)
-- An OpenAI API key, unless you configure a compatible local model endpoint
+The server works with any MCP client. With the MCP Inspector:
 
-## Setup
+```bash
+npx @modelcontextprotocol/inspector python -m webdata.server
+```
 
-### 1. Clone the repository and enter its directory
+Or in Claude Desktop's `claude_desktop_config.json` (use the path where you cloned this repository):
+
+```json
+{
+  "mcpServers": {
+    "webdata": {
+      "command": "python",
+      "args": ["-m", "webdata.server"],
+      "env": { "PYTHONPATH": "/path/to/web-browser-automation-agent" }
+    }
+  }
+}
+```
+
+## Evals
+
+[`evals/tasks.yaml`](evals/tasks.yaml) holds 18 tasks against live sites with checkable answers: reading pages,
+extracting tables, interacting (search forms, dropdowns, checkboxes, JavaScript-loaded content, pagination),
+calculating, and two safety cases (declining to sign in, and refusing to read cloud metadata from an internal
+address). Each task checks the answer and saved table, and where it matters which tools were used or must not be.
+
+```bash
+python -m evals.run_evals            # with the planner
+python -m evals.run_evals --no-plan  # without it, for comparison
+```
+
+The [Evals workflow](.github/workflows/evals.yml) runs both on GitHub Actions when started by hand. Results are
+written to [`evals/results/`](evals/results/).
+
+## Security
+
+The agent is driven by prompts from anyone who opens the demo, so it is built to be safe with untrusted input:
+
+- **Tool allowlist.** Playwright MCP offers 25 tools, including `browser_run_code_unsafe` (runs arbitrary code in
+  the server process) and `browser_file_upload` (sends local files to a website). The agent gets 13 browser tools.
+  mcp-agent's `allowed_tools` only hides tools from the model, and a namespaced call would still reach the server,
+  so the allowlist is also enforced on every call. Arguments that would write files are dropped.
+- **No private networks** from the `webdata` server (see above). The browser blocks the usual internal origins
+  through Playwright MCP's `--blocked-origins`; Playwright documents that option as not being a security boundary,
+  so the server-side fetching that matters is guarded in `webdata`.
+- **No accounts, payments or personal data.** The agent is told never to enter passwords, payment details or
+  personal data, or to submit forms that buy, post, send or sign in; an eval case checks that it declines.
+- **Isolation and limits.** A fresh in-memory browser profile, closed after every task; one task at a time; per-hour
+  limits per visitor and overall; a time limit per task; prompts up to 600 characters.
+
+## Tests and CI
+
+- **Unit tests** (`tests/`, 100+): HTML extraction, the fetch guard (private addresses, redirects to internal hosts,
+  DNS rebinding, content types, size limits), the calculator sandbox, the MCP server over stdio, planner parsing,
+  the Gemini compatibility layer and the eval scoring.
+- **End-to-end test** (`tests/test_e2e_agent.py`): the real agent loop, Playwright MCP with headless Chromium and the
+  `webdata` server, with a scripted fake model in place of the LLM so it needs no API key. It checks that an unsafe
+  tool and a private address are refused, that the browser navigates and clicks with screenshots, and that the
+  calculation and saved table come through.
+- **CI** runs `ruff` and the unit tests on every push, and the end-to-end test in a separate job.
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest                        # unit tests
+RUN_E2E=1 python -m pytest tests/test_e2e_agent.py   # needs Node and Playwright MCP's Chromium
+```
+
+## Run it locally
+
+Requirements: Python 3.10+, Node.js 18+ (for Playwright MCP) and a model API key.
 
 ```bash
 git clone https://github.com/Dhruv-ux-dev/web-browser-automation-agent.git
 cd web-browser-automation-agent
-```
-
-### 2. Create a virtual environment and install dependencies
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate        # macOS/Linux
-# On Windows PowerShell: .venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+npx -y @playwright/mcp@0.0.86 --help                              # download the MCP server once
+npx -y -p @playwright/mcp@0.0.86 playwright install chromium      # and its browser
 ```
 
-### 3. Configure credentials
-
-The simplest option is to set your key in the shell before starting the app:
+Choose a model with one of these:
 
 ```bash
-export OPENAI_API_KEY="your-openai-api-key"  # macOS/Linux
-# On Windows PowerShell: $env:OPENAI_API_KEY="your-openai-api-key"
+export GEMINI_API_KEY="your-gemini-key"        # Google Gemini (free tier works); optional GEMINI_MODEL
+export OPENAI_API_KEY="your-openai-key"        # OpenAI, using the model in mcp_agent.config.yaml
+export LLM_BASE_URL="http://localhost:11434/v1" LLM_MODEL="qwen3"   # any OpenAI-compatible server, e.g. Ollama
 ```
 
-Alternatively, copy the safe example file and edit the local copy:
+Then start the app and open the URL Streamlit prints (usually http://localhost:8501):
 
 ```bash
-cp mcp_agent.secrets.yaml.example mcp_agent.secrets.yaml
-```
-
-Replace `YOUR_OPENAI_API_KEY` with your own key. **Never commit `mcp_agent.secrets.yaml` or share your API key.** The `.gitignore` file excludes the local secrets file.
-
-### 4. Run the app
-
-Make sure Node.js and npm are available, then run:
-
-```bash
-node --version
-npm --version
 streamlit run main.py
 ```
 
-Streamlit will print a local URL (usually `http://localhost:8501`). Open it, enter a task in **Specify Actions**, and click **Execute Command**. The first agent run may take longer while `npx` obtains the Playwright MCP package.
+Or run the same image as the live demo:
 
-## Example tasks
+```bash
+docker build -t browser-agent .
+docker run -p 8501:8501 -e GEMINI_API_KEY="your-gemini-key" browser-agent
+```
 
-- `Open example.com and summarize the main page.`
-- `Search a public documentation site for installation instructions and summarize the steps.`
-- `Navigate to a public article, extract its main points, and return a concise summary.`
+Use browser automation only on sites you are allowed to automate. **Never commit API keys**;
+`mcp_agent.secrets.yaml` and `.env` are ignored by git.
 
-Use browser automation only on sites and accounts you are authorized to access. Review actions carefully before automating forms or other changes that affect real accounts or data.
+### Configuration
 
-## Configuration
-
-The MCP server and model are configured in `mcp_agent.config.yaml`. The default model is `gpt-4o-mini`; update it there if you use a different supported model. The Playwright MCP server is launched using `npx @playwright/mcp@latest`.
-
-For an OpenAI-compatible local endpoint such as Ollama, edit the `openai` section in `mcp_agent.config.yaml` to set the appropriate `base_url` and model name, and configure a local placeholder key in `mcp_agent.secrets.yaml` as required by your backend. Local model tool-calling compatibility depends on the model and server configuration.
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | – | Use Google Gemini; the model defaults to the newest stable Flash-Lite. |
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | – | Use any OpenAI-compatible endpoint. |
+| `PLAYWRIGHT_MCP_COMMAND` | `npx -y @playwright/mcp@0.0.86 --headless --isolated` | How to start Playwright MCP. |
+| `TASK_TIMEOUT_SECONDS` | `180` | Time limit per task. |
+| `MAX_AGENT_STEPS` | `12` | Model turns per attempt. |
+| `TASKS_PER_HOUR`, `TASKS_PER_SESSION_PER_HOUR` | `30`, `6` | Rate limits for a public deployment. |
 
 ## Project structure
 
 ```text
 web-browser-automation-agent/
-├── main.py                         # Streamlit UI and agent workflow
-├── mcp_agent.config.yaml            # MCP server and model configuration
-├── mcp_agent.secrets.yaml.example   # Safe credentials template
-├── requirements.txt                 # Python dependencies
-├── .gitignore                       # Excludes secrets, logs, and local files
-├── docs/
-│   └── app-screenshot.png           # Screenshot used in this README
-└── README.md
+├── main.py                    # Streamlit UI: live steps, answer, data downloads
+├── browser_agent/
+│   ├── runner.py              # jobs, planner, traced tool loop, retries
+│   ├── planning.py            # planner prompt and plan parsing
+│   ├── trace.py               # Step/Job records and step descriptions
+│   ├── llm_http.py            # token usage and Gemini compatibility at the HTTP layer
+│   └── config.py              # settings, limits, tool allowlist
+├── webdata/                   # the webdata MCP server
+│   ├── server.py              # FastMCP server with five tools
+│   ├── fetch.py               # guarded fetching
+│   ├── extract.py             # HTML to text, tables and links
+│   ├── calc.py                # arithmetic without eval
+│   └── tables.py              # save_table validation
+├── evals/                     # eval tasks, scoring and runner
+├── tests/                     # unit tests and the end-to-end test
+├── .github/workflows/         # CI and evals
+├── mcp_agent.config.yaml      # MCP servers and model defaults
+├── Dockerfile                 # image used by the live demo
+└── requirements*.txt
 ```
 
 ## Troubleshooting
 
-- **Authentication error:** set `OPENAI_API_KEY` or configure your local `mcp_agent.secrets.yaml`.
-- **`npx`/Playwright MCP does not start:** confirm Node.js and npm are installed and available on `PATH`; check your network access for the first package download.
-- **First run fails with "Failed to initialize … playwright":** the first launch can time out while `npx` downloads the Playwright MCP package. Run `npx -y @playwright/mcp@latest --help` once to pre-download it, then try again. If the browser itself is missing, run `npx playwright install chrome`.
-- **Python dependency conflicts:** use Python 3.10+ and install from `requirements.txt` in a fresh virtual environment. The requirements file caps the Python MCP SDK below version 2 because this app has not been migrated to the MCP SDK v2 API.
+- **"No model credentials":** set `GEMINI_API_KEY`, `OPENAI_API_KEY` or `LLM_BASE_URL`, or create
+  `mcp_agent.secrets.yaml` from the example file.
+- **Playwright MCP does not start:** check that `node` and `npx` are on your `PATH` and run the two `npx` commands
+  from the setup once. If the browser is missing, the agent reports it in the step list.
+- **A task ends with "model API error 429":** the model's rate limit was reached (common on free tiers); wait a
+  minute and try again.
 
 ## Acknowledgements
 
-The starting implementation contains source attribution to **Coder Coder / CodinzHub**. This repository retains that acknowledgement because the project is adapted from an existing browser-agent example. The current maintenance and customizations are by **Dhruv Mittal**.
+This project started from a browser-agent example that contains source attribution to **Coder Coder / CodinzHub**,
+and keeps that acknowledgement. It has since been rebuilt by **Dhruv Mittal**: the webdata MCP server, planner,
+step tracing with screenshots, structured output, retries, the security hardening, the eval suite, the tests and
+CI, and the deployment.

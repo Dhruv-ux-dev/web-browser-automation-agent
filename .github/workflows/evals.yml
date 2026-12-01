@@ -1,0 +1,50 @@
+name: Evals
+
+# Runs the agent on evals/tasks.yaml against live websites with a real model. Started by hand because it uses the
+# model API quota. Needs the repository secret GEMINI_API_KEY.
+on:
+  workflow_dispatch:
+    inputs:
+      compare_without_planner:
+        description: Also run every task without the planner
+        type: boolean
+        default: true
+      only:
+        description: Comma-separated task ids (empty runs all)
+        required: false
+        default: ""
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      PLAYWRIGHT_MCP_COMMAND: playwright-mcp --headless --isolated --no-sandbox --browser chromium --output-dir /tmp/playwright-output --blocked-origins http://localhost;http://127.0.0.1;http://0.0.0.0;http://169.254.169.254;http://metadata.google.internal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Playwright MCP and Chromium
+        run: |
+          npm install -g @playwright/mcp@0.0.86
+          "$(npm root -g)/@playwright/mcp/node_modules/.bin/playwright" install --with-deps chromium
+      - run: pip install -r requirements.txt
+      - name: Run with the planner
+        run: python -m evals.run_evals ${{ inputs.only && format('--only {0}', inputs.only) || '' }}
+      - name: Run without the planner
+        if: inputs.compare_without_planner
+        run: python -m evals.run_evals --no-plan ${{ inputs.only && format('--only {0}', inputs.only) || '' }}
+      - name: Add the results to the job summary
+        if: always()
+        run: cat evals/results/*.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-results
+          path: evals/results/
