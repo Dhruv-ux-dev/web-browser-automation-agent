@@ -58,6 +58,16 @@ def _describe_empty_elements(root) -> None:
                 tag.append(NavigableString(f" Rating: {value} "))
 
 
+def _expand_truncated_links(root) -> None:
+    """Listings often cut long link text ('A Light in the ...') and keep the full text in the title attribute."""
+    for link in root.find_all("a", title=True):
+        shown = clean(link.get_text(" "))
+        full = clean(link["title"])
+        stem = shown.rstrip(".… ").lower()
+        if shown.endswith(("...", "…")) and stem and full.lower().startswith(stem):
+            link.string = full
+
+
 def readable_text(html: str, max_chars: int = 6000) -> tuple[str, str, bool]:
     """Return (title, text, truncated). Headings become '#' lines and list items '- ' lines."""
     soup = parse(html)
@@ -68,6 +78,7 @@ def readable_text(html: str, max_chars: int = 6000) -> tuple[str, str, bool]:
     for tag in root.find_all(PAGE_CHROME):
         tag.decompose()
     _describe_empty_elements(root)
+    _expand_truncated_links(root)
     articles = root.find_all("article")
     if len(articles) > 1:
         # Separate the items of a listing so each one's details (rating, price) stay with it.

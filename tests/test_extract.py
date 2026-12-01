@@ -50,6 +50,17 @@ def test_visual_only_ratings_and_labels_become_text():
     assert readable_text(page)[1].splitlines() == ["Rating: Three", "4.5 out of 5 stars"]
 
 
+def test_truncated_link_text_is_expanded_from_the_title():
+    page = """<body>
+      <h3><a href="/1" title="A Light in the Attic">A Light in the ...</a></h3>
+      <h3><a href="/2" title="Something else">Sharp Objects</a></h3>
+      <h3><a href="/3" title="Different book">Sapiens: A Brief ...</a></h3>
+    </body>"""
+    assert readable_text(page)[1].splitlines() == [
+        "### A Light in the Attic", "### Sharp Objects", "### Sapiens: A Brief ...",
+    ]
+
+
 def test_a_single_article_is_used_as_the_content():
     page = "<body><div>Site menu</div><article><h1>Story</h1><p>Body text.</p></article></body>"
     assert readable_text(page)[1] == "# Story\nBody text."
