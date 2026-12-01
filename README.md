@@ -13,7 +13,7 @@ step, with the Playwright code it ran and a screenshot, before you read the answ
 **Live demo:** https://mcp-browser-agent-1j75.onrender.com (free hosting, so the first load can take about a minute
 while it wakes up; one task runs at a time; powered by Google Gemini).
 
-![Web Browser Agent: the plan, each step with its Playwright code and screenshot, and the answer](docs/app-screenshot.png)
+![The live demo after a task that needs a click: each step with the Playwright code it ran and a screenshot](docs/app-screenshot.png)
 
 ## What it does
 
@@ -25,6 +25,8 @@ while it wakes up; one task runs at a time; powered by Google Gemini).
 | **Returns data, not just text** | When you ask for a list or table, the agent saves the rows with `save_table`; the app shows them as a table with **CSV** and **JSON** downloads. |
 | **Recovers from failures** | Transient tool errors (timeouts, closed targets) are retried once. If an attempt fails, the browser is reset and a second attempt starts with the error and a hint to change approach. If the agent runs out of steps, it is asked for its best answer instead of returning nothing. |
 | **Measured** | An eval suite of 18 live-website tasks reports the success rate, tool calls, model calls, time and tokens, with and without the planner. |
+
+![A table of the first 10 books on books.toscrape.com, collected with the webdata server, with CSV and JSON downloads](docs/data-screenshot.png)
 
 ## Architecture
 
